@@ -38,15 +38,20 @@ cleanup() {
     echo ""
     echo "🛑 Shutting down SHIELD portal services..."
     kill $(jobs -p) 2>/dev/null || true
+    lsof -ti:8000,3000 | xargs kill -9 2>/dev/null || true
     echo "✓ All services stopped."
     exit 0
 }
 trap cleanup SIGINT SIGTERM EXIT
 
+# Clean up any lingering port bindings before starting
+lsof -ti:8000,3000 | xargs kill -9 2>/dev/null || true
+sleep 1
+
 # 1. Start FastAPI Backend Server
 echo "🚀 [1/2] Launching FastAPI Backend on http://localhost:8000 ..."
 cd "$DIR/backend"
-PYTHONPATH="$DIR/backend" "$UVICORN" app.main:app --host 0.0.0.0 --port 8000 &
+PYTHONPATH="$DIR/backend" "$UVICORN" app.main:app --host 0.0.0.0 --port 8000 --reload &
 BACKEND_PID=$!
 cd "$DIR"
 

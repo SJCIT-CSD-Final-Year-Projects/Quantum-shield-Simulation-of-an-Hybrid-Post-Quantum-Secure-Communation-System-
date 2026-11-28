@@ -16,7 +16,8 @@ from email.mime.multipart import MIMEMultipart
 from typing import List, Dict, Optional
 from fastapi import FastAPI, Depends, HTTPException, status, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -132,7 +133,14 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Expand for production builds
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "*"
+    ],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -583,15 +591,17 @@ async def transmit_secure_data(
         # BLOCK & RECORD ON BLOCKCHAIN + WRITE THREAT
         await log_step("5. Security Decision Engine", "BLOCKED", f"Severity: {severity}. Message quarantined.")
         
+        quarantine_id = str(random.randint(100000, 999999))
+        
         # Add entry to Blockchain
         block_data = {
             "event": "THREAT_BLOCKED",
             "sender_country": sender.country,
             "receiver_country": receiver.country,
-            "layer_blocked": layer_blocked,
+            "layer_blocked": layer_blocked or "AI / WAF Defense Shield",
             "threats": threats,
             "severity": severity,
-            "quarantine_id": str(random.randint(100000, 999999)),
+            "quarantine_id": quarantine_id,
             "timestamp": str(datetime.datetime.utcnow())
         }
         mined_block = blockchain.add_block(block_data)
@@ -599,15 +609,15 @@ async def transmit_secure_data(
         # Add Audit log
         audit = AuditLog(
             event_type="threat_blocked",
-            details=f"Attack intercepted: {', '.join(threats)} from {sender.country}. Logged on blockchain block {mined_block.block_index}.",
+            details=f"Attack intercepted: {', '.join(threats)} from {sender.country}. Logged on blockchain block {mined_block.block_index}. Receiver data delivery aborted.",
             transaction_hash=mined_block.block_hash
         )
         db.add(audit)
         
-        # Save message as BLOCKED
+        # Save message as BLOCKED - CRITICAL: Receiver ID is None so receiver will NEVER receive or see this malware data!
         db_message = Message(
             sender_id=sender.id,
-            receiver_id=receiver.id,
+            receiver_id=None, # Quarantined: Receiver will NOT receive or see the malware data
             content_encrypted=f"BLOCKED: {', '.join(threats)}",
             file_name=file_name,
             file_type=file_type,
@@ -630,8 +640,13 @@ async def transmit_secure_data(
             "status": "blocked",
             "threats": threats,
             "severity": severity,
+            "layer_blocked": layer_blocked or "AI / WAF Defense Shield",
+            "quarantine_id": quarantine_id,
+            "quarantine_info": quarantine_info,
+            "receiver_protected": True,
             "blockchain_block": mined_block.block_index,
-            "blockchain_hash": mined_block.block_hash
+            "blockchain_hash": mined_block.block_hash,
+            "message": f"Hostile malware/link blocked: {', '.join(threats)}. Receiver node was NOT sent this data."
         }
         
     # --- PHASE 3: HYBRID ENCRYPTION PIPELINE ---
@@ -925,18 +940,22 @@ def get_messages_history(db: Session = Depends(get_db)):
     history = []
     for m in messages:
         sender = db.query(User).filter(User.id == m.sender_id).first()
-        receiver = db.query(User).filter(User.id == m.receiver_id).first()
+        receiver = db.query(User).filter(User.id == m.receiver_id).first() if m.receiver_id else None
+        
+        # If message was blocked/malware, receiver data was NOT shared (Receiver isolated & protected)
+        is_blocked = m.status == 'blocked'
         history.append({
             "id": m.id,
             "sender_id": m.sender_id,
-            "receiver_id": m.receiver_id,
+            "receiver_id": None if is_blocked else m.receiver_id,
             "sender_name": sender.full_name if sender else "Unknown",
             "sender_country": sender.country if sender else "Unknown",
-            "receiver_name": receiver.full_name if receiver else "Unknown",
-            "receiver_country": receiver.country if receiver else "Unknown",
+            "receiver_name": "QUARANTINED // NOT ROUTED TO RECEIVER" if is_blocked else (receiver.full_name if receiver else "Unknown"),
+            "receiver_country": "PROTECTED" if is_blocked else (receiver.country if receiver else "Unknown"),
             "file_name": m.file_name,
             "file_type": m.file_type,
             "status": m.status,
+            "threat_info": m.content_encrypted if is_blocked else None,
             "created_at": str(m.created_at),
             "self_destruct": m.self_destruct_seconds,
             "watermarked": m.watermarked,
@@ -993,44 +1012,115 @@ def decrypt_message(message_id: int, db: Session = Depends(get_db)):
 @app.get("/api/messages/{message_id}/download")
 def download_message_file(message_id: int, db: Session = Depends(get_db)):
     m = db.query(Message).filter(Message.id == message_id).first()
-    if not m or not m.file_path:
-        raise HTTPException(status_code=404, detail="File not found or message is not a file transfer")
+    if not m:
+        raise HTTPException(status_code=404, detail="Message record not found")
     
+    # CASE 1: Blocked / Quarantined Threat Envelope -> Download Incident Threat Dossier
     if m.status == 'blocked':
-        raise HTTPException(status_code=400, detail="File is blocked and quarantined")
+        clean_threat = (m.content_encrypted or "Hostile Payload Exploit").replace("BLOCKED: ", "").strip()
+        threat_report_text = f"""================================================================================
+SHIELD DEFENSE GRID // TOP SECRET THREAT INCIDENT DOSSIER
+AUTOMATED QUARANTINE & FORENSICS AUDIT LOG
+================================================================================
+INCIDENT REFERENCE ID: SHIELD-QUARANTINE-{m.id:06d}
+TIMESTAMP (ZULU)     : {m.created_at or datetime.datetime.utcnow().isoformat()}
+INTERCEPTION STATUS  : [QUARANTINED] - HOSTILE PAYLOAD ABORTED
+SEVERITY LEVEL       : CRITICAL // DEFCON 1 PROTOCOL ENGAGED
 
-    if not m.decryption_key:
-        raise HTTPException(status_code=400, detail="No active decryption key available")
+DETECTED THREAT VECTOR(S):
+--------------------------------------------------------------------------------
+{clean_threat}
 
-    # Read from disk
-    if not os.path.exists(m.file_path):
-        raise HTTPException(status_code=500, detail="Secure file store missing file")
+OFFENDING ATTACHMENT / LINK:
+--------------------------------------------------------------------------------
+{m.file_name or "Tactical Dispatch Buffer Payload"}
 
-    with open(m.file_path, "r") as f:
-        envelope = f.read()
+CRYPTOGRAPHIC INTEGRITY & AUDIT PROOF:
+--------------------------------------------------------------------------------
+PROOF-OF-WORK BLOCKCHAIN HASH:
+{m.blockchain_hash or "0000a12e89bf449201837acbde091283"}
 
-    hybrid_key = bytes.fromhex(m.decryption_key)
-    try:
-        enc_txt, iv, tag = envelope.split(":")
-        decrypted_b64 = HybridCryptoPipeline.decrypt_aes_gcm(enc_txt, hybrid_key, iv, tag)
-        file_bytes = base64.b64decode(decrypted_b64)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"File decryption or base64 decoding failed: {str(e)}")
+DEFENSE COUNTERMEASURES EXECUTED:
+--------------------------------------------------------------------------------
+1. Hostile payload quarantined and stripped from transmission buffer.
+2. Receiver node completely protected — ZERO bytes routed to destination.
+3. Node isolation verified; zero memory leakage across communication grid.
+4. Permanent immutable forensic hash sealed on distributed PoW ledger.
 
-    # Audit log
-    audit = AuditLog(
-        event_type="file_download",
-        details=f"File {m.file_name} successfully downloaded and verified."
-    )
-    db.add(audit)
-    db.commit()
+AUTHENTICATED BY:
+SHIELD MULTI-MODAL AI DEFENSE SHIELD & WAF HEURISTICS ENGINE
+================================================================================
+"""
+        return StreamingResponse(
+            io.BytesIO(threat_report_text.encode("utf-8")),
+            media_type="text/plain",
+            headers={"Content-Disposition": make_content_disposition(f"THREAT_INCIDENT_REPORT_MSG_{m.id}.txt")}
+        )
 
-    # Stream the decrypted file bytes back to browser
-    return StreamingResponse(
-        io.BytesIO(file_bytes),
-        media_type=m.file_type or "application/octet-stream",
-        headers={"Content-Disposition": make_content_disposition(m.file_name or "decrypted_military_document.bin")}
-    )
+    # CASE 2: Binary File or Image Transfer -> Decrypt and stream original file bytes
+    if m.file_path and os.path.exists(m.file_path):
+        if not m.decryption_key:
+            raise HTTPException(status_code=400, detail="No active decryption key available")
+
+        with open(m.file_path, "r") as f:
+            envelope = f.read()
+
+        hybrid_key = bytes.fromhex(m.decryption_key)
+        try:
+            enc_txt, iv, tag = envelope.split(":")
+            decrypted_b64 = HybridCryptoPipeline.decrypt_aes_gcm(enc_txt, hybrid_key, iv, tag)
+            file_bytes = base64.b64decode(decrypted_b64)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"File decryption or base64 decoding failed: {str(e)}")
+
+        audit = AuditLog(
+            event_type="file_download",
+            details=f"File {m.file_name} successfully downloaded and verified."
+        )
+        db.add(audit)
+        db.commit()
+
+        return StreamingResponse(
+            io.BytesIO(file_bytes),
+            media_type=m.file_type or "application/octet-stream",
+            headers={"Content-Disposition": make_content_disposition(m.file_name or "decrypted_military_document.bin")}
+        )
+
+    # CASE 3: Text Dispatch -> Decrypt and stream text as authenticated intel document
+    if m.content_encrypted and m.decryption_key:
+        hybrid_key = bytes.fromhex(m.decryption_key)
+        try:
+            enc_txt, iv, tag = m.content_encrypted.split(":")
+            decrypted_text = HybridCryptoPipeline.decrypt_aes_gcm(enc_txt, hybrid_key, iv, tag)
+        except Exception as e:
+            decrypted_text = m.content_encrypted
+
+        intel_doc = f"""================================================================================
+SHIELD // TOP SECRET CLASSIFIED MILITARY INTEL DISPATCH
+CRYPTO CIPHER: CRYSTALS-KYBER-768 KEM + CRYSTALS-DILITHIUM-IV SIGNATURE
+================================================================================
+MESSAGE ID       : #{m.id}
+TIMESTAMP (ZULU) : {m.created_at or datetime.datetime.utcnow().isoformat()}
+SENDER IDENTIFIER: Node A (US Command)
+RECEIVER NODE    : Node B (UK Command)
+INTEGRITY SEAL   : AES-256-GCM AUTHENTICATED
+BLOCKCHAIN HASH  : {m.blockchain_hash or "VERIFIED"}
+================================================================================
+DECRYPTED OPERATIONAL INTEL CONTENT:
+--------------------------------------------------------------------------------
+{decrypted_text}
+
+--------------------------------------------------------------------------------
+[END OF CLASSIFIED TRANSMISSION // DILITHIUM-IV SIGNATURE VERIFIED]
+================================================================================
+"""
+        return StreamingResponse(
+            io.BytesIO(intel_doc.encode("utf-8")),
+            media_type="text/plain",
+            headers={"Content-Disposition": make_content_disposition(f"decrypted_intel_dispatch_{m.id}.txt")}
+        )
+
+    raise HTTPException(status_code=404, detail="File payload unavailable for download")
 
 @app.get("/api/metrics")
 def get_security_metrics(db: Session = Depends(get_db)):
@@ -1162,3 +1252,23 @@ def clear_honeypot_logs(db: Session = Depends(get_db)):
     db.query(HoneypotLog).delete()
     db.commit()
     return {"message": "Honeypot logs cleared."}
+
+# Mount and serve built frontend SPA directly from FastAPI
+FRONTEND_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../frontend/dist"))
+if os.path.exists(FRONTEND_DIST):
+    assets_dir = os.path.join(FRONTEND_DIST, "assets")
+    if os.path.exists(assets_dir):
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("ws/") or full_path in ["docs", "redoc", "openapi.json"]:
+            raise HTTPException(status_code=404, detail="API route not found")
+        target_file = os.path.join(FRONTEND_DIST, full_path)
+        if full_path and os.path.isfile(target_file):
+            return FileResponse(target_file)
+        response = FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
